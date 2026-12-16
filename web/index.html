@@ -332,6 +332,7 @@ input,select,textarea{font:inherit;color:var(--ink)}
         </div>
         <div class="btnbar"><button class="btn primary small" id="btnPasteImport">Importovat</button></div>
       </div>
+      <div class="hubrok" id="importVarovani" role="alert" hidden></div>
       <div class="items" id="itemsBox"></div>
       <datalist id="unitList">
         <option value="hod."></option><option value="ks"></option><option value="kus"></option>
@@ -339,7 +340,7 @@ input,select,textarea{font:inherit;color:var(--ink)}
         <option value="měsíc"></option><option value="paušál"></option><option value="normostrana"></option>
       </datalist>
       <div class="totalbar"><span class="t" id="railTotalLabel">Celkem</span><span class="v" id="railTotal">0,00 Kč</span></div>
-      <p class="hint">Import čte list „po zakázkách“ a sloupec <b>doba účt.</b> Název položky se skládá automaticky (číslo_druh_KLIENT_zakázka) a lze ho přepsat. Podle zvoleného slučování se zakázky téže skupiny (např. „Albert / 2 - Komunikace“) spojí do jednoho řádku a hodiny se sečtou. U každé položky lze u <b>MJ</b> zvolit jednotku (hod., ks, m²…). Cena za MJ se u hodinových položek bere z hodinovky; přepsáním v řádku ji lze zafixovat.</p>
+      <p class="hint">Import čte list „po zakázkách“ a sloupec <b>doba účt.</b> Název položky je číslo zakázky a zákazník (např. „04695 Savencia / 3 - Packaging / Lučina“) a lze ho přepsat. Podle zvoleného slučování se zakázky téže skupiny (např. „Albert / 2 - Komunikace“) spojí do jednoho řádku a hodiny se sečtou. Albert Komunikace se dělí podle vedoucího zakázky, na konci řádku je jeho číslo. U každé položky lze u <b>MJ</b> zvolit jednotku (hod., ks, m²…). Cena za MJ se u hodinových položek bere z hodinovky; přepsáním v řádku ji lze zafixovat.</p>
     </section>
 
     <!-- Odběratel -->
@@ -591,9 +592,27 @@ function grandTotalDue(){ return Math.round((grandTotalRaw() + roundingAmount())
 const SLUCOVANI = {
   zadne:   'Jednotlivě po zakázkách',
   albert:  'Albert po skupinách, ostatní jednotlivě',
-  skupiny: 'Všichni po skupinách (Albert Komunikace po vedoucích; New Business a Line Art jednotlivě)'
+  skupiny: 'Všichni po skupinách (Albert Komunikace podle čísla vedoucího; New Business a Line Art jednotlivě)'
 };
 const SLUCOVANI_VYCHOZI = 'albert';
+/* Albert Komunikace se na faktuře dělí podle vedoucího zakázky, místo jména je na konci řádku jeho číslo
+   (určuje účtárna, 16. 12. 2026). Repozitář je veřejný, proto jsou tu jen otisky příjmení, ne jména:
+   otisk = otiskJmena('prijmeni'), bez diakritiky a malými písmeny. Dva vedoucí se stejným číslem = jeden řádek. */
+const VEDOUCI_CISLA = { '11ff0832345b3f':3, '166fb42727b50f':3, '16aee37bbd6a0c':13, 'aaea95ab501c4':46, '1f6d7000108374':12 };
+function otiskJmena(s){   /* cyrb53 */
+  let a = 0xdeadbeef, b = 0x41c6ce57;
+  for(const ch of normPart(s)){ const k = ch.charCodeAt(0); a = Math.imul(a ^ k, 2654435761); b = Math.imul(b ^ k, 1597334677); }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(16);
+}
+/* „Jméno Příjmení“ → číslo vedoucího, nebo null, když v seznamu není */
+function cisloVedouciho(jmeno){
+  for(const slovo of normPart(jmeno).split(/[\s,]+/)){ const c = slovo && VEDOUCI_CISLA[otiskJmena(slovo)]; if(c) return c; }
+  return null;
+}
+/* upozornění z posledního importu (zakázky Albert Komunikace bez čísla vedoucího) */
+let importVarovani = [];
 
 function clientParts(zakaznik){ return String(zakaznik||'').split('/').map(s=>s.trim()).filter(Boolean); }
 function normPart(s){ return stripDia(String(s||'')).toLowerCase().replace(/\s+/g,' ').trim(); }
@@ -602,33 +621,35 @@ function normPart(s){ return stripDia(String(s||'')).toLowerCase().replace(/\s+/
 function mergeDepth(zakaznik, varianta){
   const np = clientParts(zakaznik).map(normPart);
   if(varianta === 'zadne') return 0;
+  if(np[0] === 'albert' && (np[1]||'').includes('komunikace')) return 3;  /* Albert Komunikace — podle vedoucího */
   if(varianta === 'albert') return np[0] === 'albert' ? 2 : 0;
   /* varianta 'skupiny' */
   if((np[0]||'').replace(/\s+/g,'').startsWith('lineart')) return 0;      /* Line Art (Group) — jednotlivě */
   if(np.some(x => x.includes('new business'))) return 0;                  /* jakýkoli New Business — jednotlivě */
-  if(np[0] === 'albert' && (np[1]||'').includes('komunikace')) return 3;  /* Albert Komunikace — po týmech */
   return 2;
 }
 /* Z pole surových řádků {cislo, zakaznik, zakazka, hodiny, vedouci} vyrobí položky faktury podle zvolené varianty.
-   Hloubka 3 (Albert Komunikace) se slučuje podle vedoucího zakázky (sloupec „vedoucí zak.“ na listu „činnosti“);
-   jméno vedoucího se na fakturu nepíše, místo něj se uvede tým (třetí část názvu zákazníka), při více týmech
-   všechny oddělené čárkou. Bez údaje o vedoucím (vložení ze schránky) se slučuje podle týmu. */
+   Hloubka 3 (Albert Komunikace) se slučuje podle čísla vedoucího zakázky (sloupec „vedoucí zak.“ na listu
+   „činnosti“): „Albert / 2 - Komunikace / 12“. Vedoucí bez čísla, nebo vložení ze schránky, kde vedoucí není:
+   řádek zůstane s názvem týmu místo čísla a do importVarovani se zapíše upozornění. */
 function rowsToItems(rows, varianta){
   varianta = SLUCOVANI[varianta] ? varianta : SLUCOVANI_VYCHOZI;
-  const out = [], groups = new Map();
+  const out = [], groups = new Map(), bezCisla = new Map();
   for(const r of rows){
     const depth = mergeDepth(r.zakaznik, varianta);
     if(depth > 0){
       const parts = clientParts(r.zakaznik);
       const base = parts.slice(0, 2), team = depth >= 3 ? (parts[2] || '') : '';
       const lead = depth >= 3 ? normPart(r.vedouci || '') : '';
-      const key = base.map(normPart).join(' / ') + (depth >= 3 ? ' / ' + (lead ? '@' + lead : normPart(team)) : '');
+      const cisloVed = lead ? cisloVedouciho(lead) : null;
+      if(depth >= 3 && !cisloVed){ const kdo = String(r.vedouci || '').trim(); bezCisla.set(kdo, (bezCisla.get(kdo) || []).concat(r.cislo || '?')); }
+      const key = base.map(normPart).join(' / ') + (depth >= 3 ? ' / ' + (cisloVed ? '#' + cisloVed : lead ? '@' + lead : normPart(team)) : '');
       let g = groups.get(key);
       if(!g){
-        g = { qty: 0, unit:'hod.', label: '', price: null, _base: base.join(' / '), _teams: [] };
+        g = { qty: 0, unit:'hod.', label: '', price: null, _base: base.concat(cisloVed || []).join(' / '), _teams: [] };
         groups.set(key, g); out.push(g);
       }
-      if(team && !g._teams.some(t => normPart(t) === normPart(team))) g._teams.push(team);
+      if(team && !cisloVed && !g._teams.some(t => normPart(t) === normPart(team))) g._teams.push(team);
       g.qty += r.hodiny;
     } else {
       out.push({ qty: r.hodiny, unit:'hod.', label: buildLabel(r.cislo, r.zakaznik, r.zakazka), price: null });
@@ -643,17 +664,16 @@ function rowsToItems(rows, varianta){
       delete it._base; delete it._teams;
     }
   }
+  importVarovani = [...bezCisla].map(([kdo, cisla]) => (kdo ? 'vedoucí ' + kdo + ' nemá přidělené číslo' : 'chybí údaj o vedoucím') + ' (zakázky ' + [...new Set(cisla)].join(', ') + ')');
   return out;
 }
 
+/* Popisek jednotlivé zakázky: číslo a zákazník tak, jak je v TeamInu, např. „04695 Savencia / 3 - Packaging / Lučina“.
+   Tenhle tvar účtárna načítá nejlépe; podtržítka jí rozpoznávání kazí, proto se v popisku nikdy neobjeví.
+   Název zakázky se uvede, jen když zákazník chybí. */
 function buildLabel(cislo, zakaznik, zakazka){
-  const parts = clientParts(zakaznik);
-  const client = parts[0] ? stripDia(parts[0]).toUpperCase().replace(/\s+/g,'_') : '';
-  let typeNum = '';
-  if(parts[1]){ const t = parts[1].match(/^(\d+)/); if(t) typeNum = t[1]; }
-  const sub = parts[2] ? stripDia(parts[2]).toUpperCase().replace(/\s+/g,'_') : '';
-  const zak = stripDia(String(zakazka||'')).replace(/\s+/g,'_').replace(/_{2,}/g,'_');
-  return [cislo, typeNum, client, sub, zak].filter(Boolean).join('_');
+  const text = clientParts(zakaznik).join(' / ') || String(zakazka || '');
+  return (String(cislo || '') + ' ' + text).replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 /* ================= Parsing hours ================= */
@@ -997,7 +1017,8 @@ function buildInvoiceDoc(){
       lbl:{ fontSize:7, color:PDF_SOFT, bold:true, characterSpacing:1.2 },
       sumLbl:{ fontSize:7, color:PDF_SOFT, characterSpacing:1.2 },
     },
-    defaultStyle:{ font:'Roboto', fontSize:9.4, color:PDF_INK, lineHeight:1.2 },
+    /* bez slitků (fi, fl): v textu PDF by z nich zbylo jen „f“ a automat účtárny by četl „grafcké“ */
+    defaultStyle:{ font:'Roboto', fontSize:9.4, color:PDF_INK, lineHeight:1.2, fontFeatures:{ liga:false } },
   };
 }
 
@@ -1072,7 +1093,7 @@ async function saveFaktura(){
 async function openFaktura(number){
   try{
     const rec = await api.get('/api/faktury/' + encodeURIComponent(number));
-    state = JSON.parse(JSON.stringify(rec.snapshot));
+    state = JSON.parse(JSON.stringify(rec.snapshot)); importVarovani = []; renderImportVarovani();
     if(state.vatRate === undefined) state.vatRate = 21;
     if(state.hideQty === undefined) state.hideQty = nastaveni.skrytMnozstvi !== false;
     if(state.roundTotal === undefined) state.roundTotal = false;   /* starší faktura byla vystavena bez zaokrouhlení */
@@ -1169,12 +1190,18 @@ $('itemsBox').addEventListener('click', e => {
   refresh();
 });
 
+/* upozornění zůstává nad položkami, dokud se neotevře jiná faktura nebo neproběhne další import */
+function renderImportVarovani(){
+  const box = $('importVarovani');
+  box.hidden = !importVarovani.length;
+  box.innerHTML = importVarovani.length ? '<b>Albert Komunikace bez čísla vedoucího:</b> ' + esc(importVarovani.join('; ')) + '. Doplňte číslo na konec řádku ručně' + (importVarovani.some(v => v.startsWith('chybí')) ? ', nebo nahrajte celou tabulku (.xls), kde vedoucí je' : '') + '.' : '';
+}
 $('btnFile').addEventListener('click', () => $('fileInput').click());
 $('fileInput').addEventListener('change', e => {
   const f = e.target.files[0]; if(!f) return;
   const reader = new FileReader();
   reader.onload = () => {
-    try { state.items = importXml(reader.result); const n = state.items.length; applyHub(); refresh(); flash(`Načteno ${n} zakázek z tabulky.`); }
+    try { state.items = importXml(reader.result); const n = state.items.length; applyHub(); refresh(); renderImportVarovani(); flash(`Načteno ${n} položek z tabulky.`); }
     catch(err){ flash(err.message, true); }
     e.target.value = '';
   };
@@ -1186,7 +1213,7 @@ $('btnPasteImport').addEventListener('click', () => {
   if(!items.length){ flash('Ve vloženém textu se nenašly žádné řádky se zakázkami.', true); return; }
   state.items = state.items.concat(items); applyHub();
   $('pasteBox').value = ''; $('pasteArea').classList.remove('open');
-  refresh(); flash(`Přidáno ${items.length} položek.`);
+  refresh(); renderImportVarovani(); flash(`Přidáno ${items.length} položek.`);
 });
 $('btnAddRow').addEventListener('click', () => {
   state.items.push({ qty:1, unit:'hod.', label:'', price:null });
@@ -1225,7 +1252,7 @@ $('btnNew').addEventListener('click', () => {
   state.invoice.vsManual = false;
   state.invoice.issue = todayISO();
   state.invoice.due = plusDaysISO(todayISO(),14);
-  state.items = [];
+  state.items = []; importVarovani = []; renderImportVarovani();
   state.hubManual = false; decideHub();
   fillForm(); refresh();
   flash(`Založena faktura ${state.invoice.number}.` + (state.hub ? ' Přidán řádek „' + hubPopisek() + '“.' : ''));

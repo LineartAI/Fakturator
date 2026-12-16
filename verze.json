@@ -1,7 +1,7 @@
 {
-  "verze": "1.8.0",
-  "datum": "2026-11-24",
-  "popis": "Pronájem HUB: výběr zakázky (ACC, KREA, DTP) a připomínka výše HUBu na začátku účetního roku LineArtu (1. října).",
+  "verze": "1.9.0",
+  "datum": "2026-12-16",
+  "popis": "Albert Komunikace se na faktuře dělí podle vedoucího zakázky (na konci řádku je jeho číslo) a názvy zakázek jsou kratší a bez podtržítek, aby je účtárna načetla automaticky.",
   "soubory": [
     "server.js",
     "web/index.html",
